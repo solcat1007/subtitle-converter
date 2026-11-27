@@ -8,19 +8,32 @@
   - 纯 tkinter GUI，零外部依赖
   - 拖拽或浏览选择文件，支持批量转换
   - 预览原始内容与转换结果对比
-  - 编码自动检测（UTF-8 / UTF-8-BOM / GBK / UTF-16）
+  - 编码自动检测（UTF-8 / UTF-8-BOM / GBK / GB18030 / BIG5 / UTF-16）
   - 内置中英文双语切换
   - 窗口打开即全屏
+  - v2.0 新增：命令行模式、时间轴偏移、批量扫描、进度提示、--easter 彩蛋
 作者：File Agent
 日期：2026-07-05
+更新：2026-11-27 (v2.0)
 """
 
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox, scrolledtext
+import argparse
+import glob
 import os
 import re
-import ctypes
-from ctypes import wintypes
+import sys
+
+# v2.0：tkinter 与 Windows 拖拽仅在需要时导入，保证 CLI 在无桌面/非 Windows 环境可用
+try:
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox, scrolledtext
+except ImportError:  # 无图形环境时仅禁用 GUI，CLI 仍可用
+    tk = None
+
+IS_WINDOWS = sys.platform == 'win32'
+if IS_WINDOWS:
+    import ctypes
+    from ctypes import wintypes
 
 # 注意：ctypes.wintypes 并未导出 HDROP 类型。
 # HDROP 本质是一个句柄（void*），因此统一用 wintypes.HANDLE 代替。
@@ -28,172 +41,177 @@ from ctypes import wintypes
 
 from pathlib import Path
 
-# ============================================================================
-# Windows 拖拽支持（通过 WM_DROPFILES 消息，纯标准库实现）
-# ============================================================================
+if IS_WINDOWS:
+    # ============================================================================
+    # Windows 拖拽支持（通过 WM_DROPFILES 消息，纯标准库实现）
+    # ============================================================================
 
-# 加载必要的 Windows API
-user32 = ctypes.windll.user32
-shell32 = ctypes.windll.shell32
-kernel32 = ctypes.windll.kernel32
+    # 加载必要的 Windows API
+    user32 = ctypes.windll.user32
+    shell32 = ctypes.windll.shell32
+    kernel32 = ctypes.windll.kernel32
 
-# 定义 Windows 消息常量
-WM_DROPFILES = 0x0233
+    # 定义 Windows 消息常量
+    WM_DROPFILES = 0x0233
 
-# 定义 DragAcceptFiles（在 shell32.dll中）/ DragQueryFile / DragFinish 的函数签名
-shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
-shell32.DragAcceptFiles.restype = None
+    # 定义 DragAcceptFiles（在 shell32.dll中）/ DragQueryFile / DragFinish 的函数签名
+    shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+    shell32.DragAcceptFiles.restype = None
 
-shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
-shell32.DragQueryFileW.restype = wintypes.UINT
+    shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+    shell32.DragQueryFileW.restype = wintypes.UINT
 
-shell32.DragFinish.argtypes = [wintypes.HANDLE]
-shell32.DragFinish.restype = None
+    shell32.DragFinish.argtypes = [wintypes.HANDLE]
+    shell32.DragFinish.restype = None
 
 
-def enable_file_drop(widget, callback):
-    """
-    为指定的 tkinter 控件启用 Windows 文件拖拽功能。
-    通过 ctypes 调用 Windows API，将 WM_DROPFILES 消息绑定到 tkinter 回调。
+    def enable_file_drop(widget, callback):
+        """
+        为指定的 tkinter 控件启用 Windows 文件拖拽功能。
+        通过 ctypes 调用 Windows API，将 WM_DROPFILES 消息绑定到 tkinter 回调。
 
-    Args:
-        widget: tkinter 控件（通常为根窗口 Tk 或 Toplevel）
-        callback: 接收到拖拽文件列表后的回调函数，签名为 callback(file_paths: list[str])
-    """
-    hwnd = widget.winfo_id()
+        Args:
+            widget: tkinter 控件（通常为根窗口 Tk 或 Toplevel）
+            callback: 接收到拖拽文件列表后的回调函数，签名为 callback(file_paths: list[str])
+        """
+        hwnd = widget.winfo_id()
 
-    # 注册窗口接受拖拽文件
-    shell32.DragAcceptFiles(hwnd, True)
+        # 注册窗口接受拖拽文件
+        shell32.DragAcceptFiles(hwnd, True)
 
-    # 使用 tkinter 的消息处理机制拦截 WM_DROPFILES
-    def drop_handler(event):
-        """处理 WM_DROPFILES 消息，提取文件路径并调用回调"""
-        hdrop = event.data  # WM_DROPFILES 的 wParam 即为 HDROP 句柄
+        # 使用 tkinter 的消息处理机制拦截 WM_DROPFILES
+        def drop_handler(event):
+            """处理 WM_DROPFILES 消息，提取文件路径并调用回调"""
+            hdrop = event.data  # WM_DROPFILES 的 wParam 即为 HDROP 句柄
+            try:
+                # 先查询拖入的文件数量
+                count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                files = []
+                for i in range(count):
+                    # 获取每个文件的路径长度
+                    length = shell32.DragQueryFileW(hdrop, i, None, 0)
+                    if length > 0:
+                        # 分配缓冲区并获取路径
+                        buffer = ctypes.create_unicode_buffer(length + 1)
+                        shell32.DragQueryFileW(hdrop, i, buffer, length + 1)
+                        files.append(buffer.value)
+                if files:
+                    callback(files)
+            finally:
+                # 释放拖入资源
+                shell32.DragFinish(hdrop)
+
+        # 将自定义消息处理注册到 tkinter 的消息分发中
+        # tkinter 1.0 使用 'ClientMessage' 事件，需要创建自定义绑定
+        widget.tk.call('bind', str(widget), '<<DropFiles>>', None)
+        # 使用 tcl 层面注册 Windows 消息
+        widget.tk.createcommand(
+            '::tk::dnd::HandleDrop',
+            lambda *args: None
+        )
+
+        # 通过 tcl 注册 WM_DROPFILES 消息处理
         try:
-            # 先查询拖入的文件数量
-            count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
-            files = []
-            for i in range(count):
-                # 获取每个文件的路径长度
-                length = shell32.DragQueryFileW(hdrop, i, None, 0)
-                if length > 0:
-                    # 分配缓冲区并获取路径
-                    buffer = ctypes.create_unicode_buffer(length + 1)
-                    shell32.DragQueryFileW(hdrop, i, buffer, length + 1)
-                    files.append(buffer.value)
-            if files:
-                callback(files)
-        finally:
-            # 释放拖入资源
-            shell32.DragFinish(hdrop)
+            # 使用 tk 的 dnd 扩展（如果可用）或直接注册 Windows 消息
+            widget.tk.eval(f'''
+                proc ::tk::dnd::_HandleDrop {{}} {{}}
+                bind {str(widget)} <DropFiles> {{}}
+            ''')
+        except Exception:
+            pass
 
-    # 将自定义消息处理注册到 tkinter 的消息分发中
-    # tkinter 1.0 使用 'ClientMessage' 事件，需要创建自定义绑定
-    widget.tk.call('bind', str(widget), '<<DropFiles>>', None)
-    # 使用 tcl 层面注册 Windows 消息
-    widget.tk.createcommand(
-        '::tk::dnd::HandleDrop',
-        lambda *args: None
-    )
+        # 核心方案：通过 tk 的 Tcl 命令注册 Windows 消息处理
+        # 在 Windows 上，通过 createcommand 覆盖默认的消息分发
+        widget.drop_callback = callback
 
-    # 通过 tcl 注册 WM_DROPFILES 消息处理
-    try:
-        # 使用 tk 的 dnd 扩展（如果可用）或直接注册 Windows 消息
-        widget.tk.eval(f'''
-            proc ::tk::dnd::_HandleDrop {{}} {{}}
-            bind {str(widget)} <DropFiles> {{}}
-        ''')
-    except Exception:
+        # 获取 tk 窗口路径名
+        widget_path = str(widget)
+
+        # 注册 Tcl 命令来处理拖拽
+        cmd_name = f'::drophandler_{widget_path.replace(".", "_").replace("!", "")}'
+        widget.tk.createcommand(cmd_name, lambda files_str='': _process_drop(files_str, callback))
+
+        # 使用 tcl 脚本注册 WM_DROPFILES
+        tcl_script = f'''
+            proc {cmd_name}_wrapper {{}} {{
+                # 占位
+            }}
+        '''
+        widget.tk.eval(tcl_script)
+
+        # 实际上需要更底层的方式。这里用另一个方法：
+        # 在 Windows 上通过 tk 的 after 循环 + ctypes 窗口过程钩子来处理
+        # 但更简单的是直接用 tk 的 dnd 机制
+        # 我们使用一个更可靠的替代方案
+
+
+    # 简化版拖拽：注册全局 Windows 消息钩子
+    _drop_targets = {}  # hwnd -> callback 映射
+
+    # Win32 窗口过程原型
+    WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_long, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    SetWindowLongPtrW = user32.SetWindowLongPtrW
+    SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, WNDPROC]
+    SetWindowLongPtrW.restype = WNDPROC
+
+    CallWindowProcW = user32.CallWindowProcW
+    CallWindowProcW.argtypes = [WNDPROC, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    CallWindowProcW.restype = ctypes.c_long
+
+    GWL_WNDPROC = -4
+    _original_procs = {}  # hwnd -> (old_proc, new_proc) 用于恢复
+
+
+    def _window_proc(hwnd, msg, wparam, lparam):
+        """自定义窗口过程，拦截 WM_DROPFILES 消息"""
+        if msg == WM_DROPFILES and hwnd in _drop_targets:
+            callback = _drop_targets[hwnd]
+            hdrop = wparam
+            try:
+                count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                files = []
+                for i in range(count):
+                    length = shell32.DragQueryFileW(hdrop, i, None, 0)
+                    if length > 0:
+                        buffer = ctypes.create_unicode_buffer(length + 1)
+                        shell32.DragQueryFileW(hdrop, i, buffer, length + 1)
+                        files.append(buffer.value)
+                if files:
+                    callback(files)
+            finally:
+                shell32.DragFinish(hdrop)
+            return 0  # 消息已处理
+
+        # 调用原始窗口过程
+        if hwnd in _original_procs:
+            old_proc, _ = _original_procs[hwnd]
+            return CallWindowProcW(old_proc, hwnd, msg, wparam, lparam)
+        return 0
+
+
+    def register_drop_target(widget, callback):
+        """
+        注册 tkinter 窗口为文件拖拽目标。
+
+        Args:
+            widget: tkinter 控件
+            callback: 回调函数 callback(file_paths: list[str])
+        """
+        hwnd = widget.winfo_id()
+        _drop_targets[hwnd] = callback
+
+        # 允许接受拖拽
+        shell32.DragAcceptFiles(hwnd, True)
+
+        # 子类化窗口过程
+        if hwnd not in _original_procs:
+            new_proc = WNDPROC(_window_proc)
+            old_proc = SetWindowLongPtrW(hwnd, GWL_WNDPROC, new_proc)
+            _original_procs[hwnd] = (old_proc, new_proc)
+else:
+    def register_drop_target(widget, callback):
+        """非 Windows 平台：文件拖拽不可用，提供空实现"""
         pass
-
-    # 核心方案：通过 tk 的 Tcl 命令注册 Windows 消息处理
-    # 在 Windows 上，通过 createcommand 覆盖默认的消息分发
-    widget.drop_callback = callback
-
-    # 获取 tk 窗口路径名
-    widget_path = str(widget)
-
-    # 注册 Tcl 命令来处理拖拽
-    cmd_name = f'::drophandler_{widget_path.replace(".", "_").replace("!", "")}'
-    widget.tk.createcommand(cmd_name, lambda files_str='': _process_drop(files_str, callback))
-
-    # 使用 tcl 脚本注册 WM_DROPFILES
-    tcl_script = f'''
-        proc {cmd_name}_wrapper {{}} {{
-            # 占位
-        }}
-    '''
-    widget.tk.eval(tcl_script)
-
-    # 实际上需要更底层的方式。这里用另一个方法：
-    # 在 Windows 上通过 tk 的 after 循环 + ctypes 窗口过程钩子来处理
-    # 但更简单的是直接用 tk 的 dnd 机制
-    # 我们使用一个更可靠的替代方案
-
-
-# 简化版拖拽：注册全局 Windows 消息钩子
-_drop_targets = {}  # hwnd -> callback 映射
-
-# Win32 窗口过程原型
-WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_long, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-SetWindowLongPtrW = user32.SetWindowLongPtrW
-SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, WNDPROC]
-SetWindowLongPtrW.restype = WNDPROC
-
-CallWindowProcW = user32.CallWindowProcW
-CallWindowProcW.argtypes = [WNDPROC, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-CallWindowProcW.restype = ctypes.c_long
-
-GWL_WNDPROC = -4
-_original_procs = {}  # hwnd -> (old_proc, new_proc) 用于恢复
-
-
-def _window_proc(hwnd, msg, wparam, lparam):
-    """自定义窗口过程，拦截 WM_DROPFILES 消息"""
-    if msg == WM_DROPFILES and hwnd in _drop_targets:
-        callback = _drop_targets[hwnd]
-        hdrop = wparam
-        try:
-            count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
-            files = []
-            for i in range(count):
-                length = shell32.DragQueryFileW(hdrop, i, None, 0)
-                if length > 0:
-                    buffer = ctypes.create_unicode_buffer(length + 1)
-                    shell32.DragQueryFileW(hdrop, i, buffer, length + 1)
-                    files.append(buffer.value)
-            if files:
-                callback(files)
-        finally:
-            shell32.DragFinish(hdrop)
-        return 0  # 消息已处理
-
-    # 调用原始窗口过程
-    if hwnd in _original_procs:
-        old_proc, _ = _original_procs[hwnd]
-        return CallWindowProcW(old_proc, hwnd, msg, wparam, lparam)
-    return 0
-
-
-def register_drop_target(widget, callback):
-    """
-    注册 tkinter 窗口为文件拖拽目标。
-
-    Args:
-        widget: tkinter 控件
-        callback: 回调函数 callback(file_paths: list[str])
-    """
-    hwnd = widget.winfo_id()
-    _drop_targets[hwnd] = callback
-
-    # 允许接受拖拽
-    shell32.DragAcceptFiles(hwnd, True)
-
-    # 子类化窗口过程
-    if hwnd not in _original_procs:
-        new_proc = WNDPROC(_window_proc)
-        old_proc = SetWindowLongPtrW(hwnd, GWL_WNDPROC, new_proc)
-        _original_procs[hwnd] = (old_proc, new_proc)
 
 
 # ============================================================================
@@ -203,7 +221,7 @@ def register_drop_target(widget, callback):
 def detect_encoding(file_path):
     """
     自动检测文本文件编码。
-    依次尝试 UTF-8-BOM → UTF-8 → GBK → UTF-16-LE → UTF-16-BE → Latin-1（兜底）
+    v2.0：依次尝试 UTF-8-BOM → UTF-16 → UTF-8 → GBK → GB18030 → BIG5 → Latin-1（兜底）
 
     Args:
         file_path: 文件路径
@@ -213,37 +231,33 @@ def detect_encoding(file_path):
     """
     with open(file_path, 'rb') as f:
         raw = f.read()
+    return detect_encoding_bytes(raw)
 
+
+def detect_encoding_bytes(raw):
+    """v2.0：从原始字节检测编码，供 CLI --encoding auto 与批量扫描复用"""
     # 检查 BOM
     if raw.startswith(b'\xef\xbb\xbf'):
-        return 'utf-8-sig'  # UTF-8-BOM
+        return 'utf-8-sig'
     if raw.startswith(b'\xff\xfe'):
         return 'utf-16-le'
     if raw.startswith(b'\xfe\xff'):
         return 'utf-16-be'
 
-    # 尝试 UTF-8
-    try:
-        raw.decode('utf-8')
-        return 'utf-8'
-    except UnicodeDecodeError:
-        pass
+    for enc in ('utf-8', 'gbk', 'gb18030', 'big5'):
+        try:
+            raw.decode(enc)
+            return enc
+        except UnicodeDecodeError:
+            pass
 
-    # 尝试 GBK（中文 Windows 常见编码）
-    try:
-        raw.decode('gbk')
-        return 'gbk'
-    except UnicodeDecodeError:
-        pass
-
-    # 尝试 UTF-16
+    # 尝试 UTF-16（无 BOM）
     try:
         raw.decode('utf-16')
         return 'utf-16'
     except UnicodeDecodeError:
         pass
 
-    # 兜底
     return 'latin-1'
 
 
@@ -634,6 +648,286 @@ def parse_subtitle(file_path):
 
 
 # ============================================================================
+# v2.0 新增功能：时间轴偏移 / 字幕分析 / 批量扫描 / CLI
+# ============================================================================
+
+def parse_offset(offset_str):
+    """
+    解析时间轴偏移量字符串，返回秒数（float，可为负数）。
+
+    支持：
+      - "+1.5" / "-2"      纯秒数
+      - "500ms"            毫秒
+      - "2m30s"            分秒组合
+      - "00:00:01,500"     时间戳格式
+    """
+    s = str(offset_str).strip()
+    if not s:
+        return 0.0
+
+    # 时间戳格式 HH:MM:SS,mmm / HH:MM:SS.mmm
+    if ':' in s:
+        value = _normalize_time(s)
+        return -value if s.lstrip().startswith('-') else value
+
+    sign = -1.0 if s.startswith('-') else 1.0
+    s = s.lstrip('+-')
+
+    # 毫秒
+    if s.lower().endswith('ms'):
+        return sign * float(s[:-2]) / 1000.0
+
+    # 分秒组合，如 2m30s / 1h5m
+    units = {'h': 3600.0, 'm': 60.0, 's': 1.0}
+    total = 0.0
+    matched = False
+    for unit, factor in units.items():
+        m = re.search(r'(\d+(?:\.\d+)?)' + unit, s, re.IGNORECASE)
+        if m:
+            total += float(m.group(1)) * factor
+            matched = True
+    if matched:
+        return sign * total
+
+    # 纯数字（秒）
+    try:
+        return sign * float(s)
+    except ValueError:
+        raise ValueError(f"无法解析偏移量: {offset_str}")
+
+
+def shift_entries(entries, offset_seconds):
+    """
+    v2.0：对字幕条目整体施加时间轴偏移（正数延后，负数提前）。
+    偏移后时间不会小于 0，且条目按开始时间重新排序。
+    """
+    shifted = []
+    for e in entries:
+        start = max(0.0, e['start'] + offset_seconds)
+        end = max(start, e['end'] + offset_seconds)
+        shifted.append({'start': start, 'end': end, 'text': e['text']})
+    shifted.sort(key=lambda e: e['start'])
+    return shifted
+
+
+def analyze_subtitle(entries):
+    """v2.0：统计字幕信息，返回统计字典"""
+    if not entries:
+        return {'count': 0, 'duration': 0.0, 'characters': 0, 'overlaps': 0}
+    sorted_entries = sorted(entries, key=lambda e: e['start'])
+    overlaps = 0
+    for prev, cur in zip(sorted_entries, sorted_entries[1:]):
+        if cur['start'] < prev['end']:
+            overlaps += 1
+    return {
+        'count': len(entries),
+        'duration': max(e['end'] for e in entries) - min(e['start'] for e in entries),
+        'characters': sum(len(e['text'].replace('\n', '')) for e in entries),
+        'overlaps': overlaps,
+    }
+
+
+def scan_subtitle_files(paths, recursive=False):
+    """
+    v2.0：批量扫描文件或目录中的字幕文件。
+    paths 可以是文件路径、目录路径或通配符，返回去重后的字幕文件列表。
+    """
+    exts = {'.srt', '.vtt', '.ass', '.ssa'}
+    found = []
+    for path in paths:
+        if any(ch in path for ch in '*?['):
+            found.extend(glob.glob(path, recursive=recursive))
+        elif os.path.isdir(path):
+            pattern = os.path.join(path, '**', '*') if recursive else os.path.join(path, '*')
+            found.extend(glob.glob(pattern, recursive=recursive))
+        else:
+            found.append(path)
+
+    result = []
+    seen = set()
+    for f in found:
+        if os.path.isfile(f) and os.path.splitext(f)[1].lower() in exts:
+            abs_path = os.path.abspath(f)
+            if abs_path not in seen:
+                seen.add(abs_path)
+                result.append(f)
+    return sorted(result)
+
+
+def _progress(current, total, label=''):
+    """v2.0：向 stderr 输出简洁进度提示，避免污染 stdout 的转换结果"""
+    if total <= 0:
+        return
+    pct = current * 100 // total
+    bar = '#' * (pct // 4) + '-' * (25 - pct // 4)
+    sys.stderr.write(f"\r[{bar}] {pct:3d}%  {current}/{total} {label}")
+    sys.stderr.flush()
+    if current >= total:
+        sys.stderr.write('\n')
+
+
+def print_easter_egg():
+    """v2.0：--easter 隐藏彩蛋 —— 输出 SOLCAT ASCII 署名与解锁提示"""
+    art = r"""
+  ____             _   _       _   _
+ / ___|  ___  _ __| |_(_) __ _| |_| |__
+ \___ \ / _ \| '__| __| |/ _` | __| '_ \
+  ___) | (_) | |  | |_| | (_| | |_| | |
+ |____/ \___/|_|   \__|_|\__,_|\__|_| |_|
+"""
+    print(art)
+    print("  SOLCAT EASTER EGG PROTOCOL v2.0 — 你找到了隐藏入口")
+    print("  提示：↑↑↓↓←→←→BA · 连点标题 5 次 · 输入 solcat · Ctrl+Shift+T")
+    print("  字幕彩蛋：把任意字幕整体偏移 42 秒，里头藏着答案 ;)")
+
+
+def convert_file(input_path, target_fmt, offset_seconds=0.0, encoding='auto',
+                 output_path=None, overwrite=False):
+    """
+    v2.0：CLI 单文件转换核心。
+    返回 (output_path, entries_count, source_encoding)。
+    """
+    fmt = detect_subtitle_format(input_path)
+    if not fmt:
+        raise ValueError(f"不支持的字幕格式: {input_path}")
+
+    enc = detect_encoding(input_path) if encoding == 'auto' else encoding
+    with open(input_path, 'r', encoding=enc) as f:
+        content = f.read()
+
+    if fmt == 'srt':
+        entries = parse_srt(content)
+    elif fmt == 'vtt':
+        entries = parse_vtt(content)
+    else:
+        entries = parse_ass(content)
+
+    if offset_seconds:
+        entries = shift_entries(entries, offset_seconds)
+
+    if target_fmt == 'srt':
+        converted = to_srt(entries)
+    elif target_fmt == 'vtt':
+        converted = to_vtt(entries)
+    elif target_fmt == 'ass':
+        converted = to_ass(entries, title=os.path.basename(input_path))
+    else:
+        raise ValueError(f"未知的目标格式: {target_fmt}")
+
+    if output_path is None:
+        base = os.path.splitext(input_path)[0]
+        output_path = f"{base}_{target_fmt}.{target_fmt}"
+    if os.path.exists(output_path) and not overwrite:
+        raise FileExistsError(f"输出文件已存在（使用 --overwrite 覆盖）: {output_path}")
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    with open(output_path, 'w', encoding='utf-8') as f:
+        f.write(converted)
+    return output_path, len(entries), enc
+
+
+def build_parser():
+    """v2.0：构建命令行参数解析器"""
+    parser = argparse.ArgumentParser(
+        prog='subtitle_converter.py',
+        description='字幕格式转换器 v2.0 — SRT / VTT / ASS 互转、时间轴偏移、批量转换',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='示例:\n'
+               '  subtitle_converter.py -i in.srt -o out.vtt --to vtt\n'
+               '  subtitle_converter.py -i in.srt --to vtt --offset 1.5\n'
+               '  subtitle_converter.py -i ./subs --to srt --batch --recursive\n'
+               '  subtitle_converter.py --easter\n'
+    )
+    parser.add_argument('-i', '--input', nargs='+', help='输入字幕文件或目录（可多个）')
+    parser.add_argument('-o', '--output', help='输出文件路径（单文件模式；批量时作为输出目录）')
+    parser.add_argument('-t', '--to', choices=('srt', 'vtt', 'ass'), default='srt',
+                        help='目标格式（默认 srt）')
+    parser.add_argument('--offset', default='0',
+                        help='时间轴偏移，如 1.5 / -2 / 500ms / 2m30s / 00:00:01,500')
+    parser.add_argument('--encoding', default='auto',
+                        help='源编码：auto（检测）/ utf-8 / gbk / gb18030 / big5 / utf-16')
+    parser.add_argument('-b', '--batch', action='store_true', help='批量转换模式')
+    parser.add_argument('-r', '--recursive', action='store_true', help='批量扫描时递归子目录')
+    parser.add_argument('--overwrite', action='store_true', help='覆盖已存在的输出文件')
+    parser.add_argument('--info', action='store_true', help='仅分析字幕，不写出文件')
+    parser.add_argument('--no-progress', action='store_true', help='关闭进度提示')
+    parser.add_argument('--gui', action='store_true', help='强制启动图形界面')
+    parser.add_argument('--easter', action='store_true', help='隐藏彩蛋（嘘……）')
+    return parser
+
+
+def run_cli(argv=None):
+    """v2.0：命令行入口，返回退出码"""
+    args = build_parser().parse_args(argv)
+
+    if args.easter:
+        print_easter_egg()
+        return 0
+
+    if not args.input:
+        if args.gui or tk is None:
+            if tk is None:
+                print("错误：当前环境无 tkinter，请使用命令行参数（--help 查看用法）", file=sys.stderr)
+                return 2
+            SubtitleConverterApp().run()
+            return 0
+        # 无参数默认启动 GUI（保持 v1 行为），--help 已由 argparse 处理
+        SubtitleConverterApp().run()
+        return 0
+
+    files = scan_subtitle_files(args.input, recursive=args.recursive)
+    if not files:
+        print("错误：未找到可转换的字幕文件", file=sys.stderr)
+        return 1
+
+    if args.info:
+        for f in files:
+            entries, fmt, _ = parse_subtitle(f)
+            stats = analyze_subtitle(entries)
+            enc = detect_encoding(f)
+            print(f"{f}\n  格式={fmt} 编码={enc} 条数={stats['count']} "
+                  f"时长={stats['duration']:.2f}s 字数={stats['characters']} "
+                  f"重叠={stats['overlaps']}")
+        return 0
+
+    try:
+        offset_seconds = parse_offset(args.offset)
+    except ValueError as e:
+        print(f"错误：{e}", file=sys.stderr)
+        return 1
+
+    multiple = len(files) > 1 or args.batch
+    ok = 0
+    failed = 0
+    for i, f in enumerate(files, 1):
+        try:
+            if multiple:
+                out_dir = args.output if (args.output and os.path.isdir(args.output)) else (
+                    args.output if args.output else os.path.dirname(os.path.abspath(f)))
+                name = os.path.splitext(os.path.basename(f))[0]
+                out = os.path.join(out_dir, f"{name}_{args.to}.{args.to}")
+            else:
+                out = args.output
+
+            _, count, enc = convert_file(
+                f, args.to, offset_seconds=offset_seconds, encoding=args.encoding,
+                output_path=out, overwrite=args.overwrite or (out is None and multiple)
+            )
+            ok += 1
+            if multiple and not args.no_progress:
+                _progress(i, len(files), os.path.basename(f))
+            elif not multiple:
+                print(f"已保存: {out}（{count} 条，源编码 {enc}，偏移 {offset_seconds:+.3f}s）")
+        except Exception as e:
+            failed += 1
+            print(f"\n失败: {f} — {e}", file=sys.stderr)
+
+    if multiple:
+        print(f"批量转换完成：成功 {ok}，失败 {failed}，共 {len(files)} 个文件")
+    return 0 if failed == 0 else 1
+
+
+# ============================================================================
 # 多语言字典
 # ============================================================================
 
@@ -670,6 +964,7 @@ LANG = {
         'format_ass': 'ASS 格式',
         'select_files': '选择字幕文件',
         'ready': '就绪',
+        'offset_label': '偏移(秒)',
     },
     'en': {
         'title': 'Subtitle Converter',
@@ -703,6 +998,7 @@ LANG = {
         'format_ass': 'ASS Format',
         'select_files': 'Select Subtitle Files',
         'ready': 'Ready',
+        'offset_label': 'Offset(s)',
     }
 }
 
@@ -881,6 +1177,18 @@ class SubtitleConverterApp:
         )
         self.batch_cb.pack(side=tk.RIGHT, padx=(0, 12))
 
+        # v2.0：时间轴偏移输入框
+        tk.Label(
+            fmt_frame, text='偏移(秒)', font=('Microsoft YaHei', 10),
+            fg='#0f172a', bg='#f0fdfa'
+        ).pack(side=tk.RIGHT, padx=(0, 4))
+        self.offset_var = tk.StringVar(value='0')
+        self.offset_entry = tk.Entry(
+            fmt_frame, textvariable=self.offset_var, width=7,
+            font=('Microsoft YaHei', 10), relief='solid', bd=1
+        )
+        self.offset_entry.pack(side=tk.RIGHT, padx=(0, 8))
+
         # -- 预览区域（左右分栏） --
         preview_frame = tk.Frame(main_frame, bg='#f0fdfa')
         preview_frame.pack(fill=tk.BOTH, expand=True)
@@ -961,6 +1269,10 @@ class SubtitleConverterApp:
         self.convert_btn.config(text=lang['convert'])
         self.batch_cb.config(text=lang['batch'])
         self.status_bar.config(text=lang['ready'])
+        # v2.0：偏移标签随语言切换
+        for child in self.convert_btn.master.winfo_children():
+            if isinstance(child, tk.Label) and child.cget('text') in ('偏移(秒)', 'Offset(s)'):
+                child.config(text=lang['offset_label'])
 
         # 更新格式标签
         for child in self.convert_btn.master.winfo_children():
@@ -1045,6 +1357,13 @@ class SubtitleConverterApp:
     # 预览更新
     # --------------------------------------------------------------------------
 
+    def _get_gui_offset(self):
+        """v2.0：读取 GUI 中填写的时间轴偏移（秒）"""
+        try:
+            return parse_offset(self.offset_var.get())
+        except ValueError:
+            return 0.0
+
     def _update_preview_for_first(self):
         """更新第一个文件的预览"""
         if not self.selected_files:
@@ -1053,6 +1372,10 @@ class SubtitleConverterApp:
         file_path = self.selected_files[0]
         try:
             entries, src_fmt, raw_content = parse_subtitle(file_path)
+            # v2.0：应用时间轴偏移后再预览
+            offset = self._get_gui_offset()
+            if offset:
+                entries = shift_entries(entries, offset)
             target_fmt = self.target_format.get()
 
             # 更新原始内容
@@ -1132,6 +1455,10 @@ class SubtitleConverterApp:
         for file_path in files_to_process:
             try:
                 entries, src_fmt, raw_content = parse_subtitle(file_path)
+                # v2.0：应用时间轴偏移
+                offset = self._get_gui_offset()
+                if offset:
+                    entries = shift_entries(entries, offset)
 
                 # 检查是否同格式
                 if src_fmt == target_fmt:
@@ -1192,5 +1519,4 @@ class SubtitleConverterApp:
 # ============================================================================
 
 if __name__ == '__main__':
-    app = SubtitleConverterApp()
-    app.run()
+    sys.exit(run_cli())
