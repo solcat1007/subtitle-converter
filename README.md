@@ -1,5 +1,10 @@
 # 字幕格式转换器 (Subtitle Converter)
 
+[![CI](https://github.com/solcat1007/subtitle-converter/actions/workflows/ci.yml/badge.svg)](https://github.com/solcat1007/subtitle-converter/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)
+![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-success)
+![License](https://img.shields.io/badge/license-MIT-green)
+
 SRT / VTT / ASS(SSA) 三种字幕格式互相转换。
 
 ## 功能
